@@ -1,0 +1,355 @@
+---
+title: "Final_Clustering (Mall)"
+author: "Manuel De la Cruz"
+format: html
+editor: visual
+---
+
+# Prepping
+
+```{r}
+install.packages("plotly")
+```
+
+```{r}
+library(rio)
+library(ggplot2)
+library(corrplot)
+library(skimr)
+library(naniar)
+library(tidymodels)
+library(cluster)
+library(tidyverse)
+library(factoextra)
+library(NbClust) #Arrojará un índice que recomienda los k, es decir, según un determinado número de criterios, te recomienda k.
+library(dplyr)
+library(lubridate)
+library(plotly)
+library(tictoc)
+```
+
+# ANÁLISIS DE DATOS
+
+```{r}
+mall <- import("mall.xlsx")
+mall_n <- mall %>% filter(!is.na(Description)) %>% filter(!is.na(CustomerID)) %>% sample_n(size = 2000, replace = FALSE)
+```
+
+## Descripción de variables
+
+Se hallaran las clases de cada variable de la data.
+
+```{r}
+summary(mall_n)
+```
+
+## NA
+
+```{r}
+skim(mall)
+```
+
+## Transformación
+
+1\) Asegurarnos que la variable Invoice se registre como fecha
+
+```{r}
+mall_n <- mall_n %>%
+  mutate(
+    InvoiceDate = as_datetime(InvoiceDate), # Convertir a fecha y hora
+    `CustomerID` = as.factor(`CustomerID`) # Es factor
+  ) %>%
+  # Quitamos las filas que no tienen ID de cliente (son inútiles para RFM)
+  filter(!is.na(`CustomerID`))
+```
+
+2\) Usamos el Invoice para detectar el último día de compra del cliente y generamos un variable, la cual, mientras más bajo, significa que fue a la tienda recientemente.
+
+```{r}
+fecha_referencia <- max(mall_n$InvoiceDate) + days(1)
+
+recencia_df <- mall_n %>%
+  group_by(`CustomerID`) %>%
+  summarise(
+    Recencia = as.numeric(
+      difftime(fecha_referencia, max(InvoiceDate), units = "days")
+    )
+  )
+```
+
+3\) Calculamos el monto que un cliente pagó por sus productos, generamos una nueva variable y la juntamos con las dos anteriores agregando la frecuencia, es decir, cuántas veces fue a comprar.
+
+```{r}
+monto <- mall_n %>%
+  mutate(MontoTotal = Quantity * UnitPrice)
+
+rfm_df <- monto %>%
+  group_by(`CustomerID`) %>%
+  summarise(
+    Frecuencia = n_distinct(InvoiceNo), # Cuántas facturas únicas tiene
+    Monetario = sum(MontoTotal)         # Cuánto ha gastado en total
+  )
+```
+
+4\) Generamos la nueva data en la cual cada cliente tiene su valor de recencia, capacidad monetaria y frecuencia.
+
+```{r}
+rfm_final <- rfm_df %>%
+  left_join(recencia_df, by = "CustomerID") %>%
+  # Seleccionamos las tres métricas RFM que usaremos para el clustering
+  select(`CustomerID`, Recencia, Frecuencia, Monetario)
+
+head(rfm_final)
+```
+
+-   Se transforma a variable numérica para que funcione con el clustering.
+
+```{r}
+rfm_final$Frecuencia <- as.numeric(rfm_final$Frecuencia)
+```
+
+## Outliers
+
+Se utilizará un boxplot para detectar outliers en la data rfm_final para cada variables.
+
+```{r}
+rfm_final |> 
+  ggplot()+
+  aes(y=Frecuencia)+ 
+  geom_boxplot()
+```
+
+```{r}
+rfm_final |> 
+  ggplot()+
+  aes(y=Recencia)+ 
+  geom_boxplot()
+```
+
+```{r}
+rfm_final |> 
+  ggplot()+
+  aes(y=Monetario)+ 
+  geom_boxplot()
+```
+
+## Matriz de correlación
+
+```{r}
+solo_numericas <- rfm_final |> select(where(is.numeric))
+
+corrplot(cor(solo_numericas, 
+             use = "complete.obs"), 
+         method="number", 
+         type="lower",
+         tl.cex=0.8,
+        number.digits = 2)
+```
+
+# MÉTODO JERÁRQUICO
+
+## 1) Cálculo de Distancia
+
+Se crea una data eliminando el ID del consumidor para el clustering y cálculo de distancias.
+
+```{r}
+cluster <- rfm_final[, c(2, 3, 4)]
+```
+
+```{r}
+distancias_c= daisy(cluster, 
+                  metric="gower")
+```
+
+## 2) Determinación del número de clusters
+
+Se utiliza el método del codo para distinguir cuántos clusterings se deberían crear.
+
+```{r}
+fviz_nbclust(cluster[,1:3],      # Seleccionar columnas
+             hcut,                   # Método de clusterización elegido  
+             diss=distancias_c,        # Distancias
+             method = "wss",         # Método
+             k.max = 10,             # Pruebo con 10 cluster
+             verbose = F)
+```
+
+```{r}
+set.seed(20230880)
+res.nbclust <- NbClust(cluster[,1:3],           # Data
+                       distance = "euclidean",  # Distancia utilizada
+                       min.nc = 2,              # Mínimo
+                       max.nc = 5,              # Máximo
+                       method = "average",      # Método
+                       index ="all")   
+```
+
+## 3) Generación del cluster
+
+Se decidió la creación de 3 grupos debido a que después las mejoras en separación y cohesión no son significativas.
+
+Además, pese a que hubo 12 votos por K=2, según los índices, se eligio K=3 porque:
+
+-   produce tres segmentos con perfiles **lógicos y accionables** (Clientes Dormidos, VIP, Activos).
+
+-   **explica casi el doble de la variabilidad total** en los datos (55.0% vs. 28.5%). Esto significa que los *clusters* están **mucho mejor separados y definidos**.
+
+```{r}
+aglomerativo = hcut(x = distancias_c,       # Matriz de distancias
+                    k = 3,                # Se visualizarán 2
+                    hc_func='agnes',      # Aglomerativo
+                    hc_method = "ward.D") # Criterio para aglomerar
+```
+
+
+## 4) Exploración del clustering
+
+a\) Se genera el dendograma
+
+```{r}
+fviz_dend(aglomerativo, # Nuestro objeto cluster creado
+          rect = TRUE,  # Resalta los cluster solicitados
+          cex = 0.5)    # Tamaño de etiquetas
+```
+
+b\) Se calcula la media de cada grupo para realizar inferencias y utilidades del clustering realizado.
+
+```{r}
+aglomerativo$cluster
+```
+
+```{r}
+rfm_final_cluster<-rfm_final %>% 
+  mutate(aglomerativo=aglomerativo$cluster) #Se crea una nueva variable con esa función donde se denotan los clústers al que pertenencen cada caso. 
+
+rfm_final_cluster %>% 
+  group_by(aglomerativo) %>% 
+  summarise(Recencia=mean(Recencia),
+            Frecuencia=mean(Frecuencia),
+            Monetario=mean(Monetario))
+```
+
+c\) El siguiente código permite observar los casos agrupados ubicándolos en un plano donde el eje x contiene la mayor varianza y el eje y el siguiente nivel más alto de varianza. Es decir, las variables que caracterizan a los casos se reducen a dos, la primera y segunda dimensión.
+
+```{r}
+fviz_cluster(object = list(data=rfm_final_cluster[,2:5], 
+                           cluster = rfm_final_cluster$aglomerativo),
+             geom = c("text"), 
+             ellipse.type = "convex")
+```
+
+## 5) Validación del clustering
+
+El valor de la silueta presentó un valor de 0.43 (usando una muestra) lo cual es aceptable. Además, existen valores por encima de 0.5 para cada observación.
+
+```{r}
+fviz_silhouette(aglomerativo, label=TRUE)
+```
+
+## 6) Creación de variables
+
+Se obtuvo 3 grupos, el primero es leal, tiene más poder adquisitivo y compra más a menudo. El segundo grupo presentó un poder adquisitivo bajo, es el que frecuenta menos veces y su recencia es baja. Mientras que el primer grupo se ubica entre los dos grupos, es decir, es moderado.
+
+Por tanto, se puede crean categorías como las siguientes: "VIP", leales y en riesgo.
+
+```{r}
+rfm_final_cluster$Categoría = factor(rfm_final_cluster$aglomerativo,
+                            levels = c(1,2,3),
+                            labels = c("clientes en riesgo", "clientes VIP","clientes leales"),
+                            ordered = TRUE) #Las cateogorías pueden estar mal ubicadas debido a que se toma una muestra aleatoria de la data original.
+
+rfm_final_cluster |> count(Categoría)
+```
+
+```{r}
+plot_ly(x = rfm_final_cluster$Recencia, 
+        y = rfm_final_cluster$Frecuencia, 
+        z = rfm_final_cluster$Monetario, 
+        text=rownames(rfm_final_cluster),
+        color=rfm_final_cluster$Categoría,
+        type = "scatter3d", 
+        mode = "markers") |>
+  layout(scene = list(
+    xaxis = list(title = "Recencia"),
+    yaxis = list(title = "Frecuencia"),
+    zaxis = list(title = "Monetario")
+  ))
+```
+
+# MÉTODO K-MEANS
+
+```{r}
+cluster <- rfm_final[, c(2, 3, 4)]
+kmeans <- as.data.frame(scale(cluster))
+```
+
+## 3) Generación del clustering
+
+```{r}
+set.seed(20230880)
+tic()
+km <- kmeans(kmeans, 
+             centers = 3,     # Número de Cluster
+             iter.max = 100,  # Número de iteraciones máxima
+             nstart = 15,     # Número de puntos iniciales
+             algorithm = "Lloyd")
+toc()
+```
+
+## 4) Exploración del clustering
+
+```{r}
+print(km)
+km$cluster
+km$size
+prop.table(km$size)
+km$centers
+```
+
+```{r}
+fviz_cluster(km, data = kmeans, ellipse.type = "convex") +
+  theme_classic()
+```
+
+## 5) Validación del clustering
+
+```{r}
+km_clusters <- eclust(x = kmeans, FUNcluster = "kmeans", 
+                      k = 3, seed = 20231464,
+                      hc_metric = "euclidean",
+                      graph = FALSE) 
+```
+
+```{r}
+km_clusters$centers
+
+km_clusters$silinfo
+
+fviz_silhouette(sil.obj = km_clusters, 
+                print.summary = TRUE, 
+                palette = "jco",
+                ggtheme = theme_classic()) 
+```
+
+## 6) Caracterización del clustering
+
+```{r}
+kmeans |> 
+  mutate(cluster_kmeans=km$cluster) -> data.k
+
+
+data.k|> 
+  group_by(cluster_kmeans) |> 
+  summarise(Recencia=mean(Recencia), 
+           Frecuencia=mean(Frecuencia), 
+            Monetario=mean(Monetario))
+```
+
+```{r}
+data.k$Categoría = factor(data.k$cluster_kmeans,
+                            levels = c(1,2,3),
+                            labels = c("clientes VIP", "clientes leales","clientes en riesgo"), #Las cateogorías pueden estar mal ubicadas debido a que se toma una muestra aleatoria de la data original. De todas formas, en este caso, son ordenadas de mayor a menor, según recencia, frecuencia y cantidad monetaria.
+                            ordered = TRUE)
+
+data.k |> count(Categoría)
+```
